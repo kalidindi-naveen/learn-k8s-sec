@@ -1,3 +1,4 @@
+Doc: https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/ [Blindly Follow Steps]
 Kubernetes does not enable audit logging by default in a standard kubeadm cluster.
 
 root@controlplane:~$ cd /etc/kubernetes/
@@ -40,3 +41,73 @@ root@controlplane:/etc/kubernetes/audit$ ls
 logs  policy.yml
 root@controlplane:/etc/kubernetes/audit$ cat logs/audit.log | grep log-secret
 {"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"Metadata","auditID":"52a82a90-b325-43bb-a06a-22bf077ce029","stage":"ResponseComplete","requestURI":"/api/v1/namespaces/default/secrets?fieldManager=kubectl-create\u0026fieldValidation=Strict","verb":"create","user":{"username":"kubernetes-admin","groups":["kubeadm:cluster-admins","system:authenticated"],"extra":{"authentication.kubernetes.io/credential-id":["X509SHA256=0287a0652c87cc20643477eb4d26addd3be052ee0d1560f2abe0f8993675b8a5"]}},"sourceIPs":["172.30.1.2"],"userAgent":"kubectl/v1.37.1 (linux/amd64) kubernetes/f78e722","objectRef":{"resource":"secrets","namespace":"default","name":"log-secret","apiVersion":"v1"},"responseStatus":{"metadata":{},"code":201},"requestReceivedTimestamp":"2026-11-28T04:40:19.509694Z","stageTimestamp":"2026-11-28T04:40:19.515325Z","annotations":{"authorization.k8s.io/decision":"allow","authorization.k8s.io/reason":"RBAC: allowed by ClusterRoleBinding \"kubeadm:cluster-admins\" of ClusterRole \"cluster-admin\" to Group \"kubeadm:cluster-admins\""}}
+
+Log Audit
+---------
+Implement auditing for the cluster.
+
+Reconfigure API server
+- Use the basic audit policy and store logs at the specified location.
+Extend audit policy
+- Log additional events like persistentvolumes and configmaps.
+Set log retention
+- Retain a maximum of 2 audit log files for 10 days.
+Ensure policy usage
+- Make sure the API server uses the extended policy.
+
+root@controlplane:~$ vi /etc/kubernetes/audit-policy.yaml 
+root@controlplane:~$ cat /etc/kubernetes/audit-policy.yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["configmaps", "persistentvolumes"]
+root@controlplane:~$ cat /etc/kubernetes/manifests/kube-apiserver.yaml
+.
+.
+- --audit-policy-file=/etc/kubernetes/audit-policy.yaml
+- --audit-log-path=/var/log/kubernetes/audit/audit.log
+-  --audit-log-maxage=10
+- --audit-log-maxbackup=2
+.
+.
+volumeMounts:
+  - mountPath: /etc/kubernetes/audit-policy.yaml
+    name: audit
+    readOnly: true
+  - mountPath: /var/log/kubernetes/audit/
+    name: audit-log
+    readOnly: false
+.
+.
+volumes:
+- name: audit
+  hostPath:
+    path: /etc/kubernetes/audit-policy.yaml
+    type: File
+- name: audit-log
+  hostPath:
+    path: /var/log/kubernetes/audit/
+    type: DirectoryOrCreate
+root@controlplane:~$ cat /etc/kubernetes/manifests/kube-apiserver.yaml | grep audit
+    - --audit-policy-file=/etc/kubernetes/audit-policy.yaml
+    - --audit-log-path=/var/log/kubernetes/audit/audit.log
+    -  --audit-log-maxage=10
+    - --audit-log-maxbackup=2
+    - mountPath: /etc/kubernetes/audit-policy.yaml
+      name: audit
+    - mountPath: /var/log/kubernetes/audit/
+      name: audit-log
+  - name: audit
+      path: /etc/kubernetes/audit-policy.yaml
+  - name: audit-log
+      path: /var/log/kubernetes/audit/
+root@controlplane:~$ crictl ps | grep api
+ba3bdfa7d4d7a       82ae6c548117f       4 minutes ago       Running             kube-apiserver            6                   45b5d316ff00d       kube-apiserver-controlplane               kube-system
+root@controlplane:~$ ls /var/log/kubernetes/audit/
+audit.log
+root@controlplane:~$ k create cm redis-data --from-literal=username=lalitha
+configmap/redis-data created
+root@controlplane:~$ grep 'redis-data' /var/log/kubernetes/audit/audit.log
