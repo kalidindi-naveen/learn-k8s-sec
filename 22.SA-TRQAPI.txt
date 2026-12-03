@@ -1,0 +1,139 @@
+projected volume with TokenRequest API
+--------------------------------------
+root@controlplane:~$ k create sa naveen-ops
+serviceaccount/naveen-ops created
+root@controlplane:~$ k get ns
+NAME                 STATUS   AGE
+cilium-secrets       Active   28d
+default              Active   28d
+kube-node-lease      Active   28d
+kube-public          Active   28d
+kube-system          Active   28d
+local-path-storage   Active   28d
+root@controlplane:~$ k get sa | grep naveen
+naveen-ops   22s
+root@controlplane:~$ 
+root@controlplane:~$ k run nginx --image nginx -o yaml --dry-run=client > pod.yml
+root@controlplane:~$ vi pod.yml 
+root@controlplane:~$ cat pod.yml 
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    run: nginx
+  name: nginx
+spec:
+  serviceAccountName: naveen-ops
+  containers:
+  - image: nginx
+    name: nginx
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+status: {}
+root@controlplane:~$ k apply -f pod.yml 
+pod/nginx created
+root@controlplane:~$ k describe po nginx | grep mount
+root@controlplane:~$ k describe po nginx | grep mount
+root@controlplane:~$ k describe po nginx | grep var  
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-7nrqd (ro)
+root@controlplane:~$ k exec nginx -- cat /var/run/secrets/kubernetes.io/serviceaccount/token
+<TKN>
+root@controlplane:~$ k delete -f pod.yml 
+pod "nginx" deleted from default namespace
+
+root@controlplane:~$ vi pod.yml 
+root@controlplane:~$ cat pod.yml 
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    run: nginx
+  name: nginx
+spec:
+  automountServiceAccountToken: false ## Added
+  serviceAccountName: naveen-ops
+  containers:
+  - image: nginx
+    name: nginx
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+status: {}
+
+root@controlplane:~$ k apply -f pod.yml
+pod/nginx created
+root@controlplane:~$ k describe po nginx | grep var
+root@controlplane:~$ k exec nginx -- cat /var/run/secrets/kubernetes.io/serviceaccount/token
+cat: /var/run/secrets/kubernetes.io/serviceaccount/token: No such file or directory
+command terminated with exit code 1
+
+
+Take Scenario
+-------------
+
+ServiceAccount: vault-client
+          │
+          ▼
+Kubernetes issues a signed token
+          │
+          ├── Identity: system:serviceaccount:demo:vault-client
+          ├── Audience: vault
+          ├── Requested lifetime: 1 hour
+          └── Bound to this Pod
+          │
+          ▼
+Kubelet writes token into a projected volume
+          │
+          ▼
+Application reads file and sends token to Vault
+
+#################################################
+ServiceAccount identity
+        ↓
+TokenRequest API issues a short-lived JWT
+        ↓
+kubelet writes it into a projected volume
+        ↓
+volumeMount exposes it inside the container
+        ↓
+application reads the token file
+#################################################
+
+root@controlplane:~$ vi app.yml 
+root@controlplane:~$ cat app.yml 
+apiVersion: v1
+kind: Pod
+metadata:
+  name: token-demo
+  namespace: demo
+spec:
+  serviceAccountName: vault-client
+  automountServiceAccountToken: false
+
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "sleep 86400"]
+
+    volumeMounts:
+    - name: vault-identity
+      mountPath: /var/run/vault-identity
+      readOnly: true
+
+  volumes:
+  - name: vault-identity
+    projected:
+      sources:
+      - serviceAccountToken:
+          path: token
+          audience: vault
+          expirationSeconds: 600 ## Min is 10 min --> after 10min it will rotate token.
+root@controlplane:~$ k apply -f app.yml 
+pod/token-demo created
+root@controlplane:~$ k describe po token-demo -n demo | grep run
+      /var/run/vault-identity from vault-identity (ro)
+root@controlplane:~$ k exec -n demo token-demo -- cat /var/run/vault-identity/token
+
+Note: For projected ServiceAccount tokens, don’t use subPath.
+Why: Kubernetes rotates the token by replacing the file. A subPath mount stays connected to the old file, so it eventually contains an expired token
